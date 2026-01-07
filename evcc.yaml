@@ -1,0 +1,187 @@
+mqtt:
+  broker: 192.168.1.21:1883
+  topic: evcc # root topic for publishing, set empty to disable
+  user: mosquitto
+  password: yourpassword
+
+meters:
+  - name: my_grid
+    type: template
+    template: solaredge-inverter
+    usage: grid
+    modbus: tcpip
+    id: 1
+    host: 192.168.1.21 # HomeAssistant Modbus Proxy AddOn
+    port: 502 # Port
+    timeout: 10s
+  - name: my_pv
+    type: template
+    template: solaredge-inverter
+    usage: pv
+    modbus: tcpip
+    id: 1
+    host: 192.168.1.21
+    port: 502
+    timeout: 10s
+  - name: feyree_meter
+    type: template
+    template: homeassistant
+    usage: charge
+    uri: http://192.168.1.21:8123 # Home Assistant URI
+    power: sensor.ev_charger_moc_w # Power Entity, Entity ID for instantaneous power measurement in watts.
+    energy: sensor.ev_charger_energija # Energy Entity, Entity ID for cumulative energy measurement in kWh. Should provide total energy consumed/produced, not daily or interval values. (optional)
+    currentL1: sensor.ev_charger_elektricni_tok # L1 Current Entity, Entity ID for L1 current measurement in amperes (optional)
+    currentL2: sensor.ev_charger_current_b # L2 Current Entity, Entity ID for L2 current measurement in amperes (optional)
+    currentL3: sensor.ev_charger_current_c # L3 Current Entity, Entity ID for L3 current measurement in amperes (optional)
+    voltageL1: sensor.ev_charger_napetost # L1 Voltage Entity, Entity ID for L1 voltage measurement in volts (optional)
+    voltageL2: sensor.ev_charger_voltage_b # L2 Voltage Entity, Entity ID for L2 voltage measurement in volts (optional)
+    voltageL3: sensor.ev_charger_voltage_c # L3 Voltage Entity, Entity ID for L3 voltage measurement in volts (optional)
+ 
+
+
+circuits:
+  - name: main # if there is only one circuit defined the name needs to be 'main'
+    title: "main circuit" # name for the UI (not implemented in UI yet)
+    #    maxCurrent: 25 # 63A (optional)
+    maxPower: 7600 # 30kW (optional)
+    GetMaxPower:
+      source: mqtt
+      topic: elektro/maxpower
+    meter: my_grid # optional
+  - name: feyree # if there is only one circuit defined the name needs to be 'main'
+    title: "Feyree" # name for the UI (not implemented in UI yet)
+    maxCurrent: 16
+    maxPower: 11000
+    parent: main
+    meter: feyree_meter
+
+
+site:
+  title: EVCC
+  meters:
+    grid: my_grid
+    pv:
+      - my_pv
+    ext:
+      - feyree_meter
+
+
+tariffs:
+  currency: EUR
+  grid:
+    type: fixed
+    price: 0.07 # fiksni grid price
+  feedin:
+    type: fixed
+    price: 0.07 # z feedin se definira cena PV el. energije na 7 centov
+
+  solar: # https://solcast.com/free-rooftop-solar-forecasting
+    - type: template
+      template: solcast
+      site: ID123 # Ressource ID of your site
+      token: XXX123 # API Token
+      from: 8 # Start time, Start time of data retrieval, specified in full hours, e.g. "6" (optional)
+      to: 20 # End time, End time of data retrieval, specified in full hours, e.g. "20" (optional)
+      interval: 3h # Interval, optional
+
+chargers:
+  - name: tuya_evse
+    type: custom
+
+    status:
+      source: http
+      uri: "http://192.168.1.21:8123/api/states/sensor.ev_charger_status"
+      method: GET
+      auth:
+        type: bearer
+        token: XX123
+
+      jq: '(.state | ascii_downcase | ltrimstr(" ") | rtrimstr(" ")) as $s | if $s == "available" then "A" elif ($s == "plugged_in" or $s == "waiting" or $s == "waiting_for_authorization" or $s == "charged") then "B" elif $s == "charging" then "C" elif $s == "fault" then "D" else "A" end'
+
+      timeout: 5s
+      cache: 0s # No cache for quick "unknown" handling
+    # 🔌 Is charging enabled?
+    enabled:
+      source: http
+      uri: "http://192.168.1.21:8123/api/states/select.ev_charger_charging"
+      method: GET
+      auth:
+        type: bearer
+        token: XXX123
+      jq: '.state == "on"'
+      timeout: 5s
+      cache: 5s
+
+    # ▶️ Start / stop charging
+    enable:
+      source: http
+      uri: "http://192.168.1.21:8123/api/services/select/select_option"
+      method: POST
+      body: >
+        {
+          "entity_id": "select.ev_charger_charging",
+          "option": "{{ if .enable }}on{{ else }}on_demand{{ end }}"
+        }
+      auth:
+        type: bearer
+        token: XXX123
+      timeout: 5s
+      cache: 0s
+
+    maxcurrent:
+      source: http
+      uri: "http://192.168.1.21:8123/api/services/number/set_value"
+      method: POST
+      body: '{"entity_id": "number.ev_charger_set_charge_current", "value": {{ .maxcurrent }}}'
+      auth:
+        type: bearer
+        token: XXX123
+      timeout: 5s
+      cache: 0s
+
+
+
+
+vehicles:
+  - name: my_vehicle
+    type: template
+    template: homeassistant
+#   template: offline
+    title: Tesla Y
+    capacity: 70 # Battery capacity (kWh), optional
+    uri: http://192.168.1.21:8123 # Home Assistant URI
+    soc: sensor.tesla_y_battery_level # State of charge [%]
+    range: sensor.tesla_y_battery_range # Remaining range [km], optional
+#   status: sensor.tesla_y_charging # Charging status, optional
+#   limitSoc: number.tesla_y_charge_limit # Target state of charge [%], optional
+    odometer: sensor.tesla_y_odometer # Odometer [km], optional
+    icon: car
+    identifiers:
+      - 02:0C:43:93:F9:98 # determined via `evcc charger` 
+
+loadpoints:
+  - title: Avto Polnilnica
+    charger: tuya_evse
+    vehicle: my_vehicle
+    circuit: feyree
+    mode: minpv # charge mode (off, now, minpv, pv)
+    
+#    soc:
+#      poll:
+#        mode: charging # SOC se bere samo med charging sejo, vsako uro, med tem je estimate
+#        interval: 60m
+#      estimate: true
+    # naslednje se nananaš samo na PV način - sonce
+#    enable:
+#      # switch on when there is at least 2000 W surplus for 1 minute
+#      delay: 1m
+#      threshold: -2000
+#    disable:
+#      # switch off if more than 2000 W are drawn from the mains for 30 minutes
+#      delay: 30m
+#      threshold: 2000
+
+
+log: debug
+#log: trace
+interval: 30s
